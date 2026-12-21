@@ -30,7 +30,8 @@
  *           maxch - удряния на pm.max_children за интервала, slow - заявки над request_slowlog_timeout; req/s
  *   tcp     връзки на уеб портовете: est, tw - TIME_WAIT, cw - CLOSE_WAIT, synr - SYN_RECV,
  *           acq - чакащи accept() от Apache
- *   long    текущи заявки над longReqSec и най-дългата от тях
+ *   long    текущи заявки над longReqSec и най-дългата от тях (без фоновите)
+ *   bg      текущи фонови заявки (bgMethods) и най-дългата от тях; за тях няма известие
  * RSS е сборна, затова споделената памет (opcache) се брои по веднъж за всеки процес.
  */
 
@@ -66,6 +67,9 @@ $cfg = array(
 
     // Заявки, по-дълги от толкова секунди, се показват в long
     'longReqSec' => 10,
+
+    // Методи на фоновите заявки: bgERP пуска cron, Watchdog и т.н. през core_Url::start() с HEAD
+    'bgMethods' => array('HEAD'),
 
     // ntfy топик за известията; '' - без известия
     'ntfyUrl' => 'https://ntfy.sh/',
@@ -225,7 +229,7 @@ function takeSample($cfg, &$state, &$alerts)
     }
 
     // PHP-FPM
-    $long = array('n' => 0, 'sec' => 0, 'method' => '', 'uri' => '');
+    $long = array('n' => 0, 'sec' => 0, 'method' => '', 'uri' => '', 'bg' => 0, 'bgSec' => 0, 'bgUri' => '');
     $fp = $procs['fpm'];
     $sockets = fpmSockets($cfg);
     if ($fp['n'] || $sockets) {
@@ -343,6 +347,10 @@ function takeSample($cfg, &$state, &$alerts)
             // Без query string - ntfy топикът е публичен
             $alerts['long'] = sprintf('request %ds %s', round($long['sec']), shortUri($long['uri'], false));
         }
+    }
+    if ($long['bg']) {
+        // Без query string - там може да има токени
+        $parts[] = sprintf('bg %d, max %.1fs %s', $long['bg'], $long['bgSec'], shortUri($long['bgUri'], false));
     }
 
     return date('Y-m-d H:i:s', (int) $now) . ', ' . implode(' | ', $parts);
@@ -647,13 +655,22 @@ function collectLong($procs, $cfg, &$long)
             continue;
         }
         $sec = (float) ($proc['request duration'] ?? 0) / 1000000;
+        $method = $proc['request method'] ?? '';
+        if (in_array($method, $cfg['bgMethods'], true)) {
+            $long['bg']++;
+            if ($sec > $long['bgSec']) {
+                $long['bgSec'] = $sec;
+                $long['bgUri'] = $uri;
+            }
+            continue;
+        }
         if ($sec < $cfg['longReqSec']) {
             continue;
         }
         $long['n']++;
         if ($sec > $long['sec']) {
             $long['sec'] = $sec;
-            $long['method'] = $proc['request method'] ?? '';
+            $long['method'] = $method;
             $long['uri'] = $uri;
         }
     }
