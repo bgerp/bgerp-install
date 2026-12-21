@@ -858,7 +858,8 @@ function sendAlerts($cfg, &$state, $alerts)
         return;
     }
 
-    $cmd = 'curl -s -m 5'
+    // -f: HTTP грешка от ntfy не се брои за изпратено известие
+    $cmd = 'curl -sf -m 5'
         . ' -H ' . escapeshellarg('Title: ' . $cfg['host'] . ' apache/php-fpm')
         . ' -H ' . escapeshellarg('Priority: high')
         . ' -d ' . escapeshellarg(implode("\n", $alerts))
