@@ -355,6 +355,8 @@ apt install -y optipng
 apt install -y pngquant
 apt install -y wget
 apt install -y curl
+apt install -y libheif-examples
+
 
 # Ubuntu 26.04 ограничава gs с AppArmor - разрешаваме му само четене на качените файлове на bgERP
 if [ -f /etc/apparmor.d/gs ]; then
