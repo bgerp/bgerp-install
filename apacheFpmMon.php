@@ -231,7 +231,7 @@ function takeSample($cfg, &$state, &$alerts)
     // PHP-FPM
     $long = array('n' => 0, 'sec' => 0, 'method' => '', 'uri' => '', 'bg' => 0, 'bgSec' => 0, 'bgUri' => '');
     $fp = $procs['fpm'];
-    $sockets = fpmSockets($cfg);
+    $sockets = fpmSockets($cfg, $state);
     if ($fp['n'] || $sockets) {
         $queues = readUnixListenQueues();
         $pools = array();
@@ -532,7 +532,7 @@ function readUnixListenQueues()
 /**
  * Адресите на FPM сокетите
  */
-function fpmSockets($cfg)
+function fpmSockets($cfg, $state)
 {
     if (!empty($cfg['fpmSockets'])) {
         return $cfg['fpmSockets'];
@@ -544,11 +544,16 @@ function fpmSockets($cfg)
         // php-fpm.sock е линк към сокета на версията
         $real = realpath($file);
         if ($real !== false) {
-            $res[$real] = 'unix://' . $real;
+            $res['unix://' . $real] = true;
         }
     }
 
-    return array_values($res);
+    // Спрян FPM изтрива сокетите си, а познатите от последния час трябва да дадат известие
+    foreach (array_keys($state['fpmPool'] ?? array()) as $addr) {
+        $res[$addr] = true;
+    }
+
+    return array_keys($res);
 }
 
 
@@ -845,6 +850,11 @@ function pruneState(&$state)
     foreach ($state['seen'] ?? array() as $k => $t) {
         if ($now - $t > 3600) {
             unset($state['seen'][$k]);
+        }
+    }
+    foreach (array_keys($state['fpmPool'] ?? array()) as $addr) {
+        if (!isset($state['seen']['fpm:' . $addr])) {
+            unset($state['fpmPool'][$addr]);
         }
     }
     foreach ($state['alerted'] ?? array() as $k => $t) {
