@@ -5,7 +5,8 @@
  * Мониторинг на натоварването на Apache и PHP-FPM
  *
  * Пуска се от cron всяка минута; прави 3 замервания (на 0, 20 и 40 сек.) и за всяко
- * дописва ред в лог файла. При критични стойности праща известие в ntfy.
+ * дописва ред в лог файла. При критични стойности праща известие в ntfy и дописва ред
+ * в отделен лог (alertLogFile) - на всяко замерване, докато проблемът трае.
  *
  *   cp apacheFpmMon.php /usr/local/sbin/
  *   echo '* * * * * root /usr/bin/php /usr/local/sbin/apacheFpmMon.php >/dev/null 2>&1' > /etc/cron.d/apacheFpmMon
@@ -22,6 +23,7 @@
  *   load    load average 1/5/15 мин. / брой ядра; cpu - заетост за интервала, iow - чакане на диск,
  *           st - отнето от хипервизора; run/blk - процеси, чакащи CPU / блокирани на I/O
  *   mem     налична памет / обща; swap - зает swap; si/so - страници/сек. от/към swap
+ *   disk    заето място на дяловете на diskPaths, като в df
  *   apache  процеси и сборна RSS; busy/idle работници (busy N/MaxRequestWorkers); W - пращат отговор,
  *           R - четат заявка, K - keepalive; req/s
  *   fpm     процеси, сборна RSS и на най-голямото дете; за всеки пул: act/idle деца (act N/pm.max_children),
@@ -48,7 +50,10 @@ $cfg = array(
     // Извън DocumentRoot: редовете съдържат URL-и на заявки
     'logFile' => '/var/log/apacheFpmMon.log',
 
-    // При надхвърляне логът се преименува на .1
+    // Само замерванията с надхвърлен праг; '' - без отделен лог
+    'alertLogFile' => '/var/log/apacheFpmMon.alert.log',
+
+    // При надхвърляне всеки от логовете се преименува на .1
     'logMaxBytes' => 50 * 1024 * 1024,
 
     // Моменти на замерванията в секунди от старта
@@ -81,6 +86,12 @@ $cfg = array(
     // Едно и също известие се повтаря най-често през толкова секунди
     'alertRepeatSec' => 600,
 
+    // Директории, за чиито дялове се следи заетото място
+    'diskPaths' => array('/var/lib/mariadb'),
+
+    // Известието за диска се праща и записва в alertLogFile най-често през толкова секунди
+    'diskRepeatSec' => 1800,
+
     // Прагове за известие (от стойността нагоре); 0 - без проверка.
     // 'N%' - процент от лимита в конфигурацията; ако лимитът не се намери, прагът не се проверява
     'alert' => array(
@@ -92,6 +103,7 @@ $cfg = array(
         'loadPerCpu' => 2,       // load average за 1 мин. на ядро
         'iowaitPct' => 40,       // % iowait
         'memAvailPct' => 40,      // налична памет под този % от общата
+        'diskUsedPct' => 85,     // % заето място на дяловете на diskPaths
         'swapOutPerSec' => 200,  // страници/сек. към swap
         'longReqSec' => 120,     // най-дългата текуща заявка, сек.
         'acceptQueue' => 10,     // връзки, чакащи accept() на уеб портовете
@@ -135,6 +147,14 @@ function main($cfg)
             $line .= ' | ALERT: ' . implode('; ', $alerts);
         }
         writeLog($cfg['logFile'], $cfg['logMaxBytes'], $line);
+        $toLog = withoutRecentDisk($cfg, $alerts, $state['logged'] ?? array());
+        if ($toLog && $cfg['alertLogFile'] !== '') {
+            // Със същия час като реда в основния лог, за да се намира лесно в него
+            writeLog($cfg['alertLogFile'], $cfg['logMaxBytes'], substr($line, 0, 19) . ', ' . implode('; ', $toLog));
+            foreach (array_keys($toLog) as $key) {
+                $state['logged'][$key] = time();
+            }
+        }
         sendAlerts($cfg, $state, $alerts);
 
         pruneState($state);
@@ -193,6 +213,15 @@ function takeSample($cfg, &$state, &$alerts)
     }
     if ($thr['swapOutPerSec'] && $so && $so[0] / $so[1] >= $thr['swapOutPerSec']) {
         $alerts['swap'] = sprintf('swap out %d p/s', round($so[0] / $so[1]));
+    }
+
+    // Диск
+    foreach ($cfg['diskPaths'] as $path) {
+        $used = readDiskUsedPct($path);
+        $parts[] = "disk {$path} " . (($used === null) ? 'n/a' : $used . '%');
+        if ($thr['diskUsedPct'] && $used !== null && $used >= $thr['diskUsedPct']) {
+            $alerts['disk:' . $path] = "disk {$path} {$used}% used";
+        }
     }
 
     // Apache
@@ -440,6 +469,18 @@ function readKeyValues($file)
     }
 
     return $res;
+}
+
+
+/**
+ * Заетото място в % на дяла на директория, както го показва df; null - няма такава
+ */
+function readDiskUsedPct($path)
+{
+    $out = array();
+    @exec('df -P ' . escapeshellarg($path) . ' 2>/dev/null', $out);
+
+    return preg_match('/\s(\d+)%\s/', $out[1] ?? '', $m) ? (int) $m[1] : null;
 }
 
 
@@ -1099,11 +1140,28 @@ function pruneState(&$state)
             unset($state['fpmPool'][$addr]);
         }
     }
-    foreach ($state['alerted'] ?? array() as $k => $t) {
-        if ($now - $t > 86400) {
-            unset($state['alerted'][$k]);
+    foreach (array('alerted', 'logged') as $type) {
+        foreach ($state[$type] ?? array() as $k => $t) {
+            if ($now - $t > 86400) {
+                unset($state[$type][$k]);
+            }
         }
     }
+}
+
+
+/**
+ * Маха известията за диска, повторени преди по-малко от diskRepeatSec; $last - кога е било всяко последно
+ */
+function withoutRecentDisk($cfg, $alerts, $last)
+{
+    foreach (array_keys($alerts) as $key) {
+        if (strncmp($key, 'disk:', 5) === 0 && time() - ($last[$key] ?? 0) < $cfg['diskRepeatSec']) {
+            unset($alerts[$key]);
+        }
+    }
+
+    return $alerts;
 }
 
 
@@ -1112,6 +1170,7 @@ function pruneState(&$state)
  */
 function sendAlerts($cfg, &$state, $alerts)
 {
+    $alerts = withoutRecentDisk($cfg, $alerts, $state['alerted'] ?? array());
     if (!$alerts || $cfg['ntfyUrl'] === '') {
         return;
     }
@@ -1119,7 +1178,8 @@ function sendAlerts($cfg, &$state, $alerts)
     $now = time();
     $isNew = false;
     foreach (array_keys($alerts) as $key) {
-        if ($now - ($state['alerted'][$key] ?? 0) >= $cfg['alertRepeatSec']) {
+        // Останалите тук известия за диска вече са за повторение
+        if (strncmp($key, 'disk:', 5) === 0 || $now - ($state['alerted'][$key] ?? 0) >= $cfg['alertRepeatSec']) {
             $isNew = true;
         }
     }
