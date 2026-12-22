@@ -22,9 +22,9 @@
  *   load    load average 1/5/15 мин. / брой ядра; cpu - заетост за интервала, iow - чакане на диск,
  *           st - отнето от хипервизора; run/blk - процеси, чакащи CPU / блокирани на I/O
  *   mem     налична памет / обща; swap - зает swap; si/so - страници/сек. от/към swap
- *   apache  процеси и сборна RSS; busy/idle работници; W - пращат отговор, R - четат заявка,
- *           K - keepalive; req/s
- *   fpm     процеси, сборна RSS и на най-голямото дете; за всеки пул: act/idle деца,
+ *   apache  процеси и сборна RSS; busy/idle работници (busy N/MaxRequestWorkers); W - пращат отговор,
+ *           R - четат заявка, K - keepalive; req/s
+ *   fpm     процеси, сборна RSS и на най-голямото дете; за всеки пул: act/idle деца (act N/pm.max_children),
  *           queue - заявки, чакащи свободно дете, по ss (при >0 pm.max_children не стига;
  *           тогава статусът не се иска, а пише "status busy"),
  *           maxch - удряния на pm.max_children за интервала, slow - заявки над request_slowlog_timeout; req/s
@@ -33,6 +33,10 @@
  *   long    текущи заявки над longReqSec и най-дългата от тях (без фоновите)
  *   bg      текущи фонови заявки (bgMethods) и най-дългата от тях; за тях няма известие
  * RSS е сборна, затова споделената памет (opcache) се брои по веднъж за всеки процес.
+ *
+ * Лимитите се четат при всяко замерване от конфигурацията на диска: на Apache от
+ * /etc/apache2/apache2.conf или /etc/httpd/conf/httpd.conf с включените файлове, на FPM - от
+ * конфигурацията на всеки работещ master процес. Промяна без reload влиза веднага в праговете.
  */
 
 if (PHP_SAPI !== 'cli') {
@@ -77,15 +81,17 @@ $cfg = array(
     // Едно и също известие се повтаря най-често през толкова секунди
     'alertRepeatSec' => 600,
 
-    // Прагове за известие (от стойността нагоре); 0 - без проверка
+    // Прагове за известие (от стойността нагоре); 0 - без проверка.
+    // 'N%' - процент от лимита в конфигурацията; ако лимитът не се намери, прагът не се проверява
     'alert' => array(
-        'apacheProc' => 150,     // процеси apache2
-        'apacheBusy' => 120,     // заети работници (MaxRequestWorkers на mpm_event по подразбиране е 150)
-        'fpmQueue' => 5,         // заявки, чакащи свободно FPM дете
+        'apacheBusy' => '70%',   // заети работници; лимит - MaxRequestWorkers
+        'apacheProc' => '90%',  // процеси apache2 без главния; лимит - максималният им брой по MPM настройките.
+                                 // Само когато server-status не се чете - иначе apacheBusy е по-точен
+        'fpmQueue' => '10%',     // заявки, чакащи свободно FPM дете; лимит - pm.max_children на пула
         'fpmMaxChildren' => 1,   // нови удряния на pm.max_children за интервала
         'loadPerCpu' => 2,       // load average за 1 мин. на ядро
         'iowaitPct' => 40,       // % iowait
-        'memAvailPct' => 5,      // налична памет под този % от общата
+        'memAvailPct' => 40,      // налична памет под този % от общата
         'swapOutPerSec' => 200,  // страници/сек. към swap
         'longReqSec' => 120,     // най-дългата текуща заявка, сек.
         'acceptQueue' => 10,     // връзки, чакащи accept() на уеб портовете
@@ -193,39 +199,47 @@ function takeSample($cfg, &$state, &$alerts)
     $procs = readProcs();
     $ap = $procs['apache'];
     $s = "apache {$ap['n']} proc " . fmtMb($ap['rss']);
+    $st = null;
     if ($cfg['apacheStatusUrl'] !== '') {
         $st = fetchStatus($state, 'apache', $now, function () use ($cfg) {
             return readApacheStatus($cfg['apacheStatusUrl']);
         });
-        if (is_array($st)) {
-            $sb = count_chars($st['Scoreboard'] ?? '', 1);
-            $busy = (int) ($st['BusyWorkers'] ?? 0);
-            $s .= sprintf(
-                ' busy %d idle %d W%d R%d K%d',
-                $busy,
-                $st['IdleWorkers'] ?? 0,
-                $sb[ord('W')] ?? 0,
-                $sb[ord('R')] ?? 0,
-                $sb[ord('K')] ?? 0
-            );
-            $acc = counterDelta($state, 'apache:acc', isset($st['Total Accesses']) ? (float) $st['Total Accesses'] : null, $now);
-            if ($acc) {
-                $s .= sprintf(' %.1f req/s', $acc[0] / $acc[1]);
-            }
-            if ($thr['apacheBusy'] && $busy >= $thr['apacheBusy']) {
-                $alerts['apacheBusy'] = "apache busy {$busy}";
-            }
-        } else {
-            $s .= ' status ' . $st;
-            if ($st === 'no answer') {
-                $alerts['apacheStatus'] = 'apache status no answer';
-            }
+    }
+    $lim = ($ap['n'] || is_array($st)) ? readApacheLimits(is_array($st) ? ($st['ServerMPM'] ?? '') : '') : null;
+    $ofLim = $lim ? '/' . $lim['workers'] : '';
+    if (is_array($st)) {
+        $sb = count_chars($st['Scoreboard'] ?? '', 1);
+        $busy = (int) ($st['BusyWorkers'] ?? 0);
+        $s .= sprintf(
+            ' busy %d%s idle %d W%d R%d K%d',
+            $busy,
+            $ofLim,
+            $st['IdleWorkers'] ?? 0,
+            $sb[ord('W')] ?? 0,
+            $sb[ord('R')] ?? 0,
+            $sb[ord('K')] ?? 0
+        );
+        $acc = counterDelta($state, 'apache:acc', isset($st['Total Accesses']) ? (float) $st['Total Accesses'] : null, $now);
+        if ($acc) {
+            $s .= sprintf(' %.1f req/s', $acc[0] / $acc[1]);
+        }
+        $t = threshold($thr['apacheBusy'], $lim['workers'] ?? 0);
+        if ($t && $busy >= $t) {
+            $alerts['apacheBusy'] = "apache busy {$busy}{$ofLim}";
+        }
+    } elseif ($st !== null) {
+        $s .= ' status ' . $st;
+        if ($st === 'no answer') {
+            $alerts['apacheStatus'] = 'apache status no answer';
         }
     }
     $parts[] = $s;
 
-    if ($thr['apacheProc'] && $ap['n'] >= $thr['apacheProc']) {
-        $alerts['apacheProc'] = "apache {$ap['n']} proc";
+    // Без server-status заетостта се съди по процесите
+    $children = max(0, $ap['n'] - 1);
+    $t = is_array($st) ? 0 : threshold($thr['apacheProc'], $lim['procs'] ?? 0);
+    if ($t && $children >= $t) {
+        $alerts['apacheProc'] = "apache {$children}" . ($lim ? '/' . $lim['procs'] : '') . ' proc';
     }
 
     // PHP-FPM
@@ -234,11 +248,14 @@ function takeSample($cfg, &$state, &$alerts)
     $sockets = fpmSockets($cfg, $state);
     if ($fp['n'] || $sockets) {
         $queues = readUnixListenQueues();
+        $fpmConf = readFpmConf($procs['fpmMasters']);
         $pools = array();
         foreach ($sockets as $addr) {
             $path = (strncmp($addr, 'unix://', 7) === 0) ? substr($addr, 7) : '';
+            $conf = $fpmConf[fpmKey($addr)] ?? null;
             $pool = array(
-                'name' => ($path !== '') ? basename($path) : $addr,
+                'name' => $conf['name'] ?? (($path !== '') ? basename($path) : $addr),
+                'max' => $conf['max'] ?? 0,
                 'queue' => $queues[$path] ?? 0,
                 'st' => null,
                 'err' => '',
@@ -273,6 +290,7 @@ function takeSample($cfg, &$state, &$alerts)
             if (isset($pools[$id])) {
                 // Същият пул и през сокета от pm.status_listen
                 $pools[$id]['queue'] = max($pools[$id]['queue'], $pool['queue']);
+                $pools[$id]['max'] = max($pools[$id]['max'], $pool['max']);
                 if (!$pools[$id]['st'] && $pool['st']) {
                     $pools[$id]['st'] = $pool['st'];
                     $pools[$id]['name'] = $pool['name'];
@@ -285,12 +303,13 @@ function takeSample($cfg, &$state, &$alerts)
         $s = "fpm {$fp['n']} proc " . fmtMb($fp['rss']) . ' (max ' . fmtMb($fp['max']) . ')';
         foreach ($pools as $pool) {
             $name = $pool['name'];
+            $ofMax = $pool['max'] ? '/' . $pool['max'] : '';
             $ps = $name;
             $st = $pool['st'];
             if ($st) {
                 $p = $st['pool'];
                 $key = 'fpm:' . $name . ':' . ($p['start time'] ?? '');
-                $ps .= sprintf(' act %d idle %d', $p['active processes'] ?? 0, $p['idle processes'] ?? 0);
+                $ps .= sprintf(' act %d%s idle %d', $p['active processes'] ?? 0, $ofMax, $p['idle processes'] ?? 0);
                 $ps .= ' queue ' . $pool['queue'];
 
                 $mc = counterDelta($state, $key . ':maxch', (float) ($p['max children reached'] ?? 0), $now);
@@ -318,8 +337,9 @@ function takeSample($cfg, &$state, &$alerts)
                     $alerts['fpmStatus:' . $name] = "fpm {$name} status no answer";
                 }
             }
-            if ($thr['fpmQueue'] && $pool['queue'] >= $thr['fpmQueue']) {
-                $alerts['fpmQueue:' . $name] = "fpm {$name} queue {$pool['queue']}";
+            $t = threshold($thr['fpmQueue'], $pool['max']);
+            if ($t && $pool['queue'] >= $t) {
+                $alerts['fpmQueue:' . $name] = "fpm {$name} queue {$pool['queue']}" . ($pool['max'] ? " (max_children {$pool['max']})" : '');
             }
             $s .= ', ' . $ps;
         }
@@ -424,21 +444,25 @@ function readKeyValues($file)
 
 
 /**
- * Брой процеси и RSS (kB) на Apache и PHP-FPM
+ * Брой процеси и RSS (kB) на Apache и PHP-FPM; конфигурационните файлове на FPM master процесите
  */
 function readProcs()
 {
     $res = array(
         'apache' => array('n' => 0, 'rss' => 0, 'max' => 0),
         'fpm' => array('n' => 0, 'rss' => 0, 'max' => 0),
+        'fpmMasters' => array(),
     );
 
     $out = array();
-    @exec('ps -e -o rss=,comm= 2>/dev/null', $out);
+    @exec('ps -ww -e -o rss=,comm=,args= 2>/dev/null', $out);
     foreach ($out as $l) {
-        $c = preg_split('/\s+/', trim($l), 2);
+        $c = preg_split('/\s+/', trim($l), 3);
         if (count($c) < 2) {
             continue;
+        }
+        if (preg_match('/^php-fpm: master process \((.+)\)\s*$/', $c[2] ?? '', $m)) {
+            $res['fpmMasters'][$m[1]] = true;
         }
         if ($c[1] === 'apache2' || $c[1] === 'httpd') {
             $k = 'apache';
@@ -558,6 +582,93 @@ function fpmSockets($cfg, $state)
 
 
 /**
+ * Пуловете от конфигурацията на работещите FPM: fpmKey(адрес) => array('name' => пул, 'max' => pm.max_children)
+ */
+function readFpmConf($masters)
+{
+    $res = array();
+    foreach (array_keys($masters) as $file) {
+        $pools = array();
+        $section = 'global';
+        fpmConfWalk($file, dirname($file), $pools, $section, 0);
+        foreach ($pools as $name => $kv) {
+            foreach (array('listen', 'pm.status_listen') as $k) {
+                $addr = str_replace('$pool', $name, $kv[$k] ?? '');
+                if ($addr !== '') {
+                    $res[fpmKey($addr)] = array('name' => $name, 'max' => (int) ($kv['pm.max_children'] ?? 0));
+                }
+            }
+        }
+    }
+
+    return $res;
+}
+
+
+/**
+ * Обхожда конфигурационен файл на FPM с включените в него и събира настройките на пуловете
+ */
+function fpmConfWalk($file, $confDir, &$pools, &$section, $depth)
+{
+    foreach ((($depth > 5) ? false : @file($file, FILE_IGNORE_NEW_LINES)) ?: array() as $l) {
+        $l = trim($l);
+        if ($l === '' || $l[0] === ';' || $l[0] === '#') {
+            continue;
+        }
+        if (preg_match('/^\[([^\]]+)\]/', $l, $m)) {
+            $section = trim($m[1]);
+            continue;
+        }
+        if (!preg_match('/^([\w.\[\]-]+)\s*=\s*(.*)$/', $l, $m)) {
+            continue;
+        }
+        $key = strtolower($m[1]);
+        $val = $m[2];
+        if ($val !== '' && ($val[0] === '"' || $val[0] === "'")) {
+            $end = strpos($val, $val[0], 1);
+            $val = ($end === false) ? substr($val, 1) : substr($val, 1, $end - 1);
+        } else {
+            $val = trim(preg_replace('/;.*$/', '', $val));
+        }
+
+        if ($key === 'include') {
+            // Относителният път е от prefix на FPM: /usr в Debian, /usr/local в официалния Docker образ
+            $prefixes = (($val[0] ?? '') === '/') ? array('') : array($confDir . '/', '/usr/', '/usr/local/');
+            foreach ($prefixes as $prefix) {
+                $files = glob($prefix . $val) ?: array();
+                if ($files) {
+                    foreach ($files as $f) {
+                        fpmConfWalk($f, $confDir, $pools, $section, $depth + 1);
+                    }
+                    break;
+                }
+            }
+        } elseif (strtolower($section) !== 'global') {
+            $pools[$section][$key] = $val;
+        }
+    }
+}
+
+
+/**
+ * Адрес на FPM за сравнение между сокет и конфигурация: unix:<realpath> или tcp:<порт>
+ */
+function fpmKey($addr)
+{
+    $addr = preg_replace('#^(unix|tcp)://#', '', $addr);
+    if ($addr === '') {
+        return '';
+    }
+    if ($addr[0] === '/') {
+        return 'unix:' . (realpath($addr) ?: $addr);
+    }
+    $p = strrpos($addr, ':');
+
+    return 'tcp:' . (($p === false) ? $addr : substr($addr, $p + 1));
+}
+
+
+/**
  * Чете статус страница, като я изключва за час, ако не отговаря като такава
  * Връща масив с данните или 'no answer' / 'n/a'
  */
@@ -611,6 +722,124 @@ function readApacheStatus($url)
     }
 
     return $res;
+}
+
+
+/**
+ * Лимитите на Apache от конфигурацията: array('workers' => MaxRequestWorkers, 'procs' => макс. процеси) или null
+ * $mpm е от server-status; без него се взима от LoadModule
+ */
+function readApacheLimits($mpm)
+{
+    // Debian търси относителните пътища от /etc/apache2, RHEL - от ServerRoot /etc/httpd
+    $ctx = null;
+    foreach (array('/etc/apache2/apache2.conf' => '/etc/apache2', '/etc/httpd/conf/httpd.conf' => '/etc/httpd') as $main => $root) {
+        if (is_readable($main)) {
+            $ctx = array('root' => $root, 'mpm' => strtolower($mpm), 'stack' => array(), 'v' => array());
+            apacheConfWalk($main, $ctx, 0);
+            break;
+        }
+    }
+    if (!$ctx) {
+        return null;
+    }
+
+    // Стойностите по подразбиране и ограниченията са като в Apache 2.4
+    $v = $ctx['v'];
+    if ($ctx['mpm'] === 'prefork') {
+        $workers = max(1, min($v['maxrequestworkers'] ?? 256, $v['serverlimit'] ?? 256));
+
+        return array('workers' => $workers, 'procs' => $workers);
+    }
+    if ($ctx['mpm'] !== 'event' && $ctx['mpm'] !== 'worker') {
+        return null;
+    }
+    $tpc = max(1, min($v['threadsperchild'] ?? 25, $v['threadlimit'] ?? 64));
+    $procs = max(1, min(intdiv($v['maxrequestworkers'] ?? 400, $tpc), $v['serverlimit'] ?? 16));
+
+    return array('workers' => $procs * $tpc, 'procs' => $procs);
+}
+
+
+/**
+ * Обхожда конфигурационен файл на Apache с включените в него и събира MPM настройките
+ */
+function apacheConfWalk($file, &$ctx, $depth)
+{
+    $text = ($depth > 10) ? false : @file_get_contents($file);
+    if ($text === false) {
+        return;
+    }
+
+    // Ред, завършващ с \, продължава на следващия
+    $text = preg_replace('/\\\\\r?\n/', ' ', $text);
+    foreach (explode("\n", $text) as $l) {
+        $l = trim($l);
+        if ($l === '' || $l[0] === '#') {
+            continue;
+        }
+        if (strncmp($l, '</', 2) === 0) {
+            array_pop($ctx['stack']);
+            continue;
+        }
+        if (preg_match('/^<(\w+)\s*([^>]*)>/', $l, $m)) {
+            $ctx['stack'][] = (strcasecmp($m[1], 'IfModule') === 0) ? apacheIfModule(trim($m[2], " \t\"'"), $ctx['mpm']) : true;
+            continue;
+        }
+        if (in_array(false, $ctx['stack'], true)) {
+            continue;
+        }
+
+        $p = preg_split('/\s+/', $l, 2);
+        $name = strtolower($p[0]);
+        $arg = trim($p[1] ?? '', " \t\"'");
+        if ($name === 'maxclients') {
+            $name = 'maxrequestworkers';
+        }
+        switch ($name) {
+            case 'serverroot':
+                $ctx['root'] = rtrim($arg, '/');
+                break;
+            case 'loadmodule':
+                if ($ctx['mpm'] === '' && preg_match('/^mpm_(\w+?)_module\b/', $arg, $m)) {
+                    $ctx['mpm'] = $m[1];
+                }
+                break;
+            case 'include':
+            case 'includeoptional':
+                $pattern = ($arg !== '' && $arg[0] === '/') ? $arg : $ctx['root'] . '/' . $arg;
+                if (is_dir($pattern)) {
+                    $pattern .= '/*';
+                }
+                foreach (glob($pattern) ?: array() as $f) {
+                    if (is_file($f)) {
+                        apacheConfWalk($f, $ctx, $depth + 1);
+                    }
+                }
+                break;
+            case 'maxrequestworkers':
+            case 'threadsperchild':
+            case 'threadlimit':
+            case 'serverlimit':
+                $ctx['v'][$name] = (int) $arg;
+                break;
+        }
+    }
+}
+
+
+/**
+ * Дали важи <IfModule $name>: проверяват се само MPM модулите, другите се приемат за заредени
+ */
+function apacheIfModule($name, $mpm)
+{
+    $neg = ($name !== '' && $name[0] === '!');
+    if (!preg_match('/^(?:mod_)?(?:mpm_)?(event|worker|prefork)(?:\.c|_module)$/i', ltrim($name, '!'), $m)) {
+        return true;
+    }
+    $on = (strtolower($m[1]) === $mpm);
+
+    return $neg ? !$on : $on;
 }
 
 
@@ -802,6 +1031,19 @@ function fcgiRead($fp, $len)
     }
 
     return $buf;
+}
+
+
+/**
+ * Прагът като число: 'N%' е процент от $limit, а при неизвестен лимит - 0 (без проверка)
+ */
+function threshold($value, $limit)
+{
+    if (!is_string($value) || substr($value, -1) !== '%') {
+        return (float) $value;
+    }
+
+    return ($limit > 0) ? max(1, round((float) $value * $limit / 100)) : 0;
 }
 
 
