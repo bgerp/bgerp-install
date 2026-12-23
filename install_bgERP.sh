@@ -357,6 +357,8 @@ apt install -y pngquant
 apt install -y wget
 apt install -y curl
 apt install -y libheif-examples
+# HEVC декодерът само се предлага от libheif1 - без него heif-convert не отваря HEIC
+apt install -y libheif-plugin-libde265
 
 curl -fL -o /tmp/vtracer.tar.gz \
   "https://github.com/visioncortex/vtracer/releases/download/1.0.0/vtracer-$(uname -m)-unknown-linux-musl.tar.gz" &&
