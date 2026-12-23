@@ -358,9 +358,12 @@ apt install -y wget
 apt install -y curl
 apt install -y libheif-examples
 
-apt install -y cargo
-cargo install vtracer --version 0.6.4 --root /usr/local
-
+curl -fL -o /tmp/vtracer.tar.gz \
+  "https://github.com/visioncortex/vtracer/releases/download/1.0.0/vtracer-$(uname -m)-unknown-linux-musl.tar.gz" &&
+sudo tar -xzf /tmp/vtracer.tar.gz --no-same-owner -C /usr/local/bin vtracer &&
+sudo chmod 755 /usr/local/bin/vtracer &&
+rm -f /tmp/vtracer.tar.gz &&
+/usr/local/bin/vtracer --version
 
 
 # Ubuntu 26.04 ограничава gs с AppArmor - разрешаваме му само четене на качените файлове на bgERP
